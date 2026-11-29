@@ -47,6 +47,8 @@ pub struct Config {
     pub broken: Option<Rule>,
     /// Faults allowed per run: lost requests, lost responses, crashes.
     pub max_faults: u8,
+    /// Hedged log puts allowed per run (see `Action::Hedge`).
+    pub max_hedges: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +223,10 @@ enum Purpose {
     Open,
     LogPut(WalSeq, Arc<WalBatch>),
     Checkpoint,
+    /// The second copy of a hedged log put. The driver takes whichever copy
+    /// answers first, so this one's response goes unread; it may still land
+    /// at any later time, even after GC collected its slot.
+    HedgeCopy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -407,6 +413,7 @@ fn on_response(p: &mut Proc, cfg: &Config, purpose: Purpose, resp: Response) {
             p.log_effects(effects);
         }
         Purpose::Checkpoint => checkpoint_step(p, resp),
+        Purpose::HedgeCopy => {}
     }
 }
 
@@ -729,6 +736,13 @@ pub struct Sys {
     pub store: BTreeMap<Path, Vec<u8>>,
     pub procs: Vec<Proc>,
     pub faults: u8,
+    pub hedges: u8,
+    /// The newest version of each key over every batch that ever landed in
+    /// the log, kept past GC: what `durable_writes_stay_visible` checks. The
+    /// store alone can't tell a late copy of a superseded batch, put back
+    /// after GC collected it and the batch that superseded it, from a lost
+    /// write.
+    pub landed: Tree,
 }
 
 /// A step: deliver one of a process's requests (the store applies it and
@@ -750,6 +764,14 @@ pub enum Action {
     },
     Crash {
         proc: usize,
+    },
+    /// Sends a second copy of one of `proc`'s log puts, as the driver does
+    /// when a put outlasts the recent p95. Equivalent copies make it
+    /// symmetric: the original's response stands for whichever copy answers
+    /// first, and the copy for the one left in flight.
+    Hedge {
+        proc: usize,
+        request: usize,
     },
     /// Deletes what GC would, as if everything were past the retention.
     Gc,
@@ -827,16 +849,33 @@ pub fn acknowledged_writes_stay_visible(_: &Checked, s: &Sys) -> bool {
     covers(&visible(&s.store), &acked)
 }
 
-/// Every batch durable in the log stays visible or superseded, acknowledged
-/// or not: a manifest must not count a slot as applied that its tree lacks.
+/// Every batch that ever landed in the log stays visible or superseded,
+/// acknowledged or not: a manifest must not count a slot as applied that
+/// its tree lacks.
 pub fn durable_writes_stay_visible(_: &Checked, s: &Sys) -> bool {
-    let batches: Vec<WalBatch> = stored_batches(&s.store).collect();
-    let durable = newest(
-        batches
-            .iter()
-            .flat_map(|b| b.ops.iter().map(|(k, v)| (k, v))),
-    );
-    covers(&visible(&s.store), &durable)
+    covers(&visible(&s.store), &s.landed.iter().collect())
+}
+
+/// Applies `req` to the store, noting a log batch it creates in `landed`.
+fn land(s: &mut Sys, req: Request) -> Response {
+    let batch = match &req {
+        Request::PutIfAbsent(Path::Log(_), bytes) => match decode::<WalRecord>(bytes) {
+            WalRecord::Batch(batch) => Some(batch),
+            WalRecord::Fence(_) => None,
+        },
+        Request::Get(_) | Request::Put(..) | Request::PutIfAbsent(..) | Request::LatestManifest => {
+            None
+        }
+    };
+    let resp = store_step(&mut s.store, req);
+    if let (Response::Created, Some(batch)) = (&resp, batch) {
+        batch.ops.into_iter().for_each(|(k, v)| {
+            if s.landed.get(&k).is_none_or(|old| v.ts > old.ts) {
+                s.landed.insert(k, v);
+            }
+        });
+    }
+    resp
 }
 
 /// Log order is timestamp order, across writers: a checkpoint applying a
@@ -883,6 +922,8 @@ impl Model for Checked {
             store: BTreeMap::new(),
             procs: (0..self.cfg.scripts.len()).map(start).collect(),
             faults: 0,
+            hedges: 0,
+            landed: Tree::new(),
         }]
     }
 
@@ -892,14 +933,34 @@ impl Model for Checked {
             true => &[Fate::Ok, Fate::Dropped, Fate::ResponseLost],
             false => &[Fate::Ok],
         };
+        let hedging = s.hedges < self.cfg.max_hedges;
         s.procs.iter().enumerate().for_each(|(proc, p)| {
-            actions.extend((0..p.outbox.len()).flat_map(|request| {
-                fates.iter().map(move |&fate| Action::Deliver {
-                    proc,
-                    request,
-                    fate,
-                })
-            }));
+            actions.extend(
+                p.outbox
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(request, (purpose, _))| {
+                        // A copy's response goes unread, so losing it changes
+                        // nothing, and losing the request is not sending it.
+                        let fates = match purpose {
+                            Purpose::HedgeCopy => &[Fate::Ok],
+                            Purpose::Open | Purpose::LogPut(..) | Purpose::Checkpoint => fates,
+                        };
+                        fates.iter().map(move |&fate| Action::Deliver {
+                            proc,
+                            request,
+                            fate,
+                        })
+                    }),
+            );
+            if hedging {
+                actions.extend(p.outbox.iter().enumerate().filter_map(
+                    |(request, (purpose, _))| {
+                        matches!(purpose, Purpose::LogPut(..))
+                            .then_some(Action::Hedge { proc, request })
+                    },
+                ));
+            }
             if p.phase == Phase::Crashed {
                 return;
             }
@@ -931,10 +992,10 @@ impl Model for Checked {
             } => {
                 let (purpose, req) = s.procs[proc].outbox.remove(request);
                 let resp = match fate {
-                    Fate::Ok => store_step(&mut s.store, req),
+                    Fate::Ok => land(&mut s, req),
                     Fate::Dropped => Response::Failed,
                     Fate::ResponseLost => {
-                        store_step(&mut s.store, req);
+                        land(&mut s, req);
                         Response::Failed
                     }
                 };
@@ -945,6 +1006,12 @@ impl Model for Checked {
                 if p.phase != Phase::Crashed {
                     on_response(p, &self.cfg, purpose, resp);
                 }
+            }
+            Action::Hedge { proc, request } => {
+                s.hedges += 1;
+                let p = &mut s.procs[proc];
+                let copy = p.outbox[request].1.clone();
+                p.send(Purpose::HedgeCopy, copy);
             }
             Action::Crash { proc } => {
                 s.faults += 1;
@@ -1009,6 +1076,34 @@ impl Checked {
         self.next_state(&s, action).expect("a step")
     }
 
+    /// Hedges `proc`'s oldest log put; panics if it has none.
+    pub fn hedge(&self, s: Sys, proc: usize) -> Sys {
+        let request = s.procs[proc]
+            .outbox
+            .iter()
+            .position(|(purpose, _)| matches!(purpose, Purpose::LogPut(..)))
+            .expect("a log put in flight");
+        self.step(s, Action::Hedge { proc, request })
+    }
+
+    /// Delivers `proc`'s requests other than hedge copies (and the ones
+    /// they lead to) until only copies are outstanding.
+    pub fn drain_but_copies(&self, mut s: Sys, proc: usize) -> Sys {
+        while let Some(request) = s.procs[proc]
+            .outbox
+            .iter()
+            .position(|(purpose, _)| !matches!(purpose, Purpose::HedgeCopy))
+        {
+            let action = Action::Deliver {
+                proc,
+                request,
+                fate: Fate::Ok,
+            };
+            s = self.next_state(&s, action).expect("a step");
+        }
+        s
+    }
+
     /// Collects the log; panics if there's nothing to collect.
     pub fn gc(&self, s: Sys) -> Sys {
         self.step(s, Action::Gc)
@@ -1040,6 +1135,7 @@ pub fn small() -> Config {
         max_manifest: 4,
         broken: None,
         max_faults: 0,
+        max_hedges: 0,
     }
 }
 

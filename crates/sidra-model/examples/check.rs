@@ -1,5 +1,5 @@
 //! Runs the model checker with progress reports:
-//!     cargo run --release -p sidra-model --example check [faults]      # exhaustive, small scenario
+//!     cargo run --release -p sidra-model --example check [faults|hedge]  # exhaustive, small scenario
 //!     cargo run --release -p sidra-model --example check fence|last-ts|keep-fences
 //!         # that protocol rule broken: search must find a violation
 use sidra_model::{Config, Rule, model, small, without};
@@ -30,15 +30,23 @@ fn main() {
         Some("fence") => broken(Rule::Fence),
         Some("last-ts") => broken(Rule::LastTs),
         Some("keep-fences") => broken(Rule::KeepFences),
-        faults => {
-            let max_faults = u8::from(faults == Some("faults"));
+        mode => {
+            // One fault, or one hedged log put, on top of `small`.
+            let (max_faults, max_hedges) = match mode {
+                Some("faults") => (1, 0),
+                Some("hedge") => (0, 1),
+                _ => (0, 0),
+            };
             model(Config {
                 max_faults,
+                max_hedges,
                 ..small()
             })
             .checker()
             .threads(threads)
-            .spawn_bfs()
+            // Depth-first keeps only the visited set, not a frontier of
+            // whole states: the fault search outgrows memory breadth-first.
+            .spawn_dfs()
             .report(&mut reporter)
             .assert_properties();
         }

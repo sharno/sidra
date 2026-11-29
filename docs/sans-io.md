@@ -46,22 +46,30 @@ are different `now` values per process.
   responses); processes crash; GC deletes old manifests, their dead
   segments and applied log slots, as if all were past the retention. A
   request in flight across a GC is a process stalled past the retention.
+  A log put can be hedged: a second copy whose response goes unread and
+  that lands any time later, even after GC collected its slot.
 - The data plane is abstract: a checkpoint's tree is one key→version map that,
   like a leaf, keeps no tombstones.
 - A store request and its response run as one step (a sound partial-order
   reduction: handling a response touches only the requester's state).
-- Properties: acknowledged and durable writes stay visible to a fresh reader;
-  log order is timestamp order; a tombstone gets dropped, a writer gets
+- Properties: acknowledged writes, and every batch that ever landed in the
+  log, stay visible to a fresh reader or superseded; log order is timestamp
+  order; a tombstone gets dropped, a writer gets
   fenced, and a stray manifest lands (non-vacuity).
 - The model's tree is one segment per checkpoint, so it can't show what a
   stray does to shared segments or orphans; the library tests do.
-- Exhaustive search of the two-writer scenario: 8.1M states in 15 s, 158M
-  with one fault in 46 min (`--ignored`). Turning off a rule (the fence, kept
-  fences, `last_ts`) fails a property within a second; `tests/trace.rs`
-  replays each scenario.
+- Exhaustive search of the two-writer scenario, depth-first: 8.1M states
+  in 11 s, 54M with one hedged log put in 77 s, 158M with one fault in 3 min
+  (`--ignored` tests, or `examples/check [faults|hedge]`). Turning off a
+  rule (the fence, kept fences, `last_ts`) fails a property within a
+  second; `tests/trace.rs` replays each scenario.
 - It found that two openers in the same millisecond could claim
   byte-identical manifests and each take the other's as its own retried
   claim. A claim now names its opening's random writer id.
 - It found that an opener retrying when a newer manifest is listed after
   its claim can be superseded forever by another doing the same (the search
   never ended). Such an opener now stops.
+- With hedged log puts, it showed that a durability property over the
+  stored log alone misfires: a late copy put back a batch after GC had
+  collected it and the delete that superseded it. The property now checks
+  every batch that ever landed.

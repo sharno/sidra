@@ -300,8 +300,8 @@ See [`spec/README.md`](spec/README.md):
 - a Stateright model (`crates/sidra-model`) that drives the crate's own
   protocol state machines (opening and fencing, the log, partial
   checkpoints, GC of manifests and the log) through every interleaving of
-  two writers, with lost requests and responses, crashes, and requests
-  that land after GC collected what they were based on. Each rule (fence, kept fences,
+  two writers, with lost requests and responses, crashes, hedged log puts,
+  and requests that land after GC collected what they were based on. Each rule (fence, kept fences,
   `last_ts`) turned off fails a property; `tests/trace.rs` replays each
   scenario;
 - Kani bounded proofs of the core functions;

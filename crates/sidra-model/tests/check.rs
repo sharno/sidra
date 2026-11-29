@@ -7,7 +7,9 @@ use stateright::{Checker, Model};
 
 fn check(cfg: Config) {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let checker = model(cfg).checker().threads(threads).spawn_bfs().join();
+    // Depth-first keeps only the visited set, not a frontier of whole
+    // states: the fault search outgrows memory breadth-first.
+    let checker = model(cfg).checker().threads(threads).spawn_dfs().join();
     checker.assert_properties();
 }
 
@@ -22,6 +24,15 @@ fn small_scenario_keeps_every_write_visible() {
 fn small_scenario_with_a_fault() {
     check(Config {
         max_faults: 1,
+        ..small()
+    });
+}
+
+#[test]
+#[ignore]
+fn small_scenario_with_a_hedged_log_put() {
+    check(Config {
+        max_hedges: 1,
         ..small()
     });
 }

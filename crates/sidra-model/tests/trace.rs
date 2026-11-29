@@ -2,9 +2,10 @@
 //! rule, every property holds; without it, a write goes missing. Process 0
 //! opens the first writer, process 1 the one that fences it; see `small`.
 
+use sidra::WalSeq;
 use sidra_model::{
-    Checked, Fate, Path, Rule, Sys, Timer, acknowledged_writes_stay_visible,
-    durable_writes_stay_visible, model, small, without,
+    Checked, Config, Fate, Path, Rule, Sys, Timer, acknowledged_writes_stay_visible,
+    durable_writes_stay_visible, model, small, visible, without,
 };
 
 const OLD: usize = 0;
@@ -118,6 +119,45 @@ fn a_checkpoint_stalled_past_gc_lands_as_a_stray_and_stops() {
         !s.store.contains_key(&Path::Manifest(2)),
         "GC deleted the stray"
     );
+    assert!(acknowledged_writes_stay_visible(&m, &s));
+    assert!(durable_writes_stay_visible(&m, &s));
+}
+
+/// The old writer's log put is hedged; the original lands and acks, the
+/// old writer checkpoints, the new writer opens, writes and checkpoints,
+/// and GC collects the applied log. Then the copy lands in its collected
+/// slot.
+fn late_copy(m: &Checked) -> Sys {
+    let mut s = m.initial();
+    s = step(m, s, OLD, Timer::Start);
+    s = m.fire(s, OLD, Timer::Write);
+    s = m.hedge(s, OLD);
+    s = m.drain_but_copies(s, OLD);
+    assert_eq!(s.acked(OLD).len(), 1);
+    s = m.fire(s, OLD, Timer::Checkpoint);
+    s = m.drain_but_copies(s, OLD);
+    s = step(m, s, NEW, Timer::Start);
+    s = step(m, s, NEW, Timer::Write);
+    s = step(m, s, NEW, Timer::Checkpoint);
+    s = m.gc(s);
+    assert!(!s.store.contains_key(&Path::Log(WalSeq(2))));
+    m.drain(s, OLD)
+}
+
+/// The copy lands below the applied slot, where no reader looks; GC
+/// deletes it once a newer manifest comes.
+#[test]
+fn a_hedge_copy_landing_after_gc_is_not_read() {
+    let m = model(Config {
+        max_hedges: 1,
+        ..small()
+    });
+    let s = late_copy(&m);
+    let copy = Path::Log(WalSeq(2));
+    assert!(s.store.contains_key(&copy), "the copy landed");
+    let mut without = s.store.clone();
+    without.remove(&copy);
+    assert_eq!(visible(&s.store), visible(&without));
     assert!(acknowledged_writes_stay_visible(&m, &s));
     assert!(durable_writes_stay_visible(&m, &s));
 }
